@@ -4,9 +4,11 @@ import copy
 import os
 import re
 import warnings
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Callable
+from typing import List, Dict, Optional, Tuple, Callable, Type
 
 from bs4 import BeautifulSoup, Tag, XMLParsedAsHTMLWarning
 
@@ -28,6 +30,379 @@ class OperationPreview:
     operation: str
     description: str
     changes: List[str]
+
+
+# ========== 合并策略规则引擎 ==========
+
+MergeStrategyResult = Tuple[List[List[int]], List[List[PendingChapter]], List[OperationPreview]]
+
+
+class MergeStrategyType(str, Enum):
+    """合并策略类型枚举"""
+    CONSECUTIVE = "consecutive"
+    NEAREST = "nearest"
+    RECURSIVE = "recursive"
+
+    @classmethod
+    def default(cls) -> "MergeStrategyType":
+        return cls.NEAREST
+
+    @classmethod
+    def from_str(cls, s: str) -> "MergeStrategyType":
+        mapping = {
+            "consecutive": cls.CONSECUTIVE,
+            "nearest": cls.NEAREST,
+            "recursive": cls.RECURSIVE,
+            "c": cls.CONSECUTIVE,
+            "n": cls.NEAREST,
+            "r": cls.RECURSIVE,
+        }
+        if s not in mapping:
+            raise ValueError(f"未知的合并策略: {s}，有效值: {', '.join(mapping.keys())}")
+        return mapping[s]
+
+
+class MergeStrategy(ABC):
+    """合并策略抽象基类"""
+
+    name: str = "base"
+    description: str = "基础合并策略"
+
+    def __init__(self, min_word_count: int = 1000, insert_separator: bool = True):
+        self.min_word_count = min_word_count
+        self.insert_separator = insert_separator
+
+    @abstractmethod
+    def apply(self, ctx: EPUBContext) -> MergeStrategyResult:
+        """执行合并策略，返回 (groups, pending_list, previews)"""
+        ...
+
+    def _mark_short_chapters(self, chapters: List[ChapterInfo]) -> Tuple[List[bool], List[bool]]:
+        """标记哪些章节是短章节（排除辅助页）"""
+        is_short = [
+            (not c.is_auxiliary and c.word_count < self.min_word_count)
+            for c in chapters
+        ]
+        is_aux = [c.is_auxiliary for c in chapters]
+        return is_short, is_aux
+
+    def _execute_merges(
+        self,
+        ctx: EPUBContext,
+        groups: List[List[int]],
+    ) -> Tuple[List[List[PendingChapter]], List[OperationPreview]]:
+        """根据分组执行合并，返回 PendingChapter 和预览"""
+        results: List[List[PendingChapter]] = []
+        previews: List[OperationPreview] = []
+        for group in groups:
+            group = sorted(set(group))
+            if len(group) < 2:
+                continue
+            pending, pv = merge_chapters(
+                ctx, group, insert_separator=self.insert_separator
+            )
+            results.append([pending])
+            previews.append(pv)
+        return results, previews
+
+    def _cleanup_groups(self, groups: List[List[int]]) -> List[List[int]]:
+        """清理分组：排序、去重、过滤无效组"""
+        cleaned: List[List[int]] = []
+        seen = set()
+        for g in groups:
+            g = sorted(set(g))
+            if len(g) >= 2:
+                key = tuple(g)
+                if key not in seen:
+                    seen.add(key)
+                    cleaned.append(g)
+        return cleaned
+
+
+class ConsecutiveMergeStrategy(MergeStrategy):
+    """
+    连续合并策略：仅合并连续的短章节组（≥2个）
+
+    适合只想把非常碎的连续小章节（如前言中多个一两段的小节）合并。
+    孤立短章节保持不动，避免影响结构。
+    """
+    name = "consecutive"
+    description = "仅合并≥2个的连续短章节，孤立短章节保持不变"
+
+    def apply(self, ctx: EPUBContext) -> MergeStrategyResult:
+        chapters = ctx.chapters
+        n = len(chapters)
+        if n < 2:
+            return [], [], []
+
+        is_short, is_aux = self._mark_short_chapters(chapters)
+        merge_groups: List[List[int]] = []
+        consumed = [False] * n
+
+        i = 0
+        while i < n:
+            if is_short[i] and not consumed[i] and not is_aux[i]:
+                j = i
+                while j < n and is_short[j] and not is_aux[j] and not consumed[j]:
+                    j += 1
+                run_len = j - i
+                if run_len >= 2:
+                    group = list(range(i, j))
+                    merge_groups.append(group)
+                    for k in group:
+                        consumed[k] = True
+                    i = j
+                    continue
+            i += 1
+
+        merge_groups = self._cleanup_groups(merge_groups)
+        pending_list, previews = self._execute_merges(ctx, merge_groups)
+        return merge_groups, pending_list, previews
+
+
+class NearestMergeStrategy(MergeStrategy):
+    """
+    就近合并策略：
+    1. 先合并≥2个的连续短章节组
+    2. 剩余的孤立短章节合并到相邻章节（字数较少的一侧；相等则向后）
+
+    适合大多数场景，既能处理连续碎章节，也能处理分散的孤立短章节。
+    """
+    name = "nearest"
+    description = "合并连续短章节 + 孤立短章节就近合并到相邻章节"
+
+    def apply(self, ctx: EPUBContext) -> MergeStrategyResult:
+        chapters = ctx.chapters
+        n = len(chapters)
+        if n < 2:
+            return [], [], []
+
+        is_short, is_aux = self._mark_short_chapters(chapters)
+        merge_groups: List[List[int]] = []
+        consumed = [False] * n
+
+        # Pass 1: 合并连续短章节 (>=2)
+        i = 0
+        while i < n:
+            if is_short[i] and not consumed[i] and not is_aux[i]:
+                j = i
+                while j < n and is_short[j] and not is_aux[j] and not consumed[j]:
+                    j += 1
+                run_len = j - i
+                if run_len >= 2:
+                    group = list(range(i, j))
+                    merge_groups.append(group)
+                    for k in group:
+                        consumed[k] = True
+                    i = j
+                    continue
+            i += 1
+
+        # Pass 2: 孤立短章节 - 合并到相邻章节（跳过辅助页）
+        for idx in range(n):
+            if not is_short[idx] or consumed[idx] or is_aux[idx]:
+                continue
+
+            left_idx = idx - 1
+            right_idx = idx + 1
+            left_ok = (
+                left_idx >= 0
+                and not consumed[left_idx]
+                and not is_aux[left_idx]
+            )
+            right_ok = (
+                right_idx < n
+                and not consumed[right_idx]
+                and not is_aux[right_idx]
+            )
+
+            group: List[int] = []
+            if left_ok and right_ok:
+                left_wc = chapters[left_idx].word_count
+                right_wc = chapters[right_idx].word_count
+                if left_wc < right_wc and left_wc < self.min_word_count * 3:
+                    left_group_idx = None
+                    for gi, g in enumerate(merge_groups):
+                        if left_idx in g:
+                            left_group_idx = gi
+                            break
+                    if left_group_idx is not None:
+                        merge_groups[left_group_idx].append(idx)
+                        consumed[idx] = True
+                        continue
+                    else:
+                        group = [left_idx, idx]
+                else:
+                    right_group_idx = None
+                    for gi, g in enumerate(merge_groups):
+                        if right_idx in g:
+                            right_group_idx = gi
+                            break
+                    if right_group_idx is not None:
+                        merge_groups[right_group_idx].insert(0, idx)
+                        consumed[idx] = True
+                        continue
+                    else:
+                        group = [idx, right_idx]
+            elif left_ok:
+                left_group_idx = None
+                for gi, g in enumerate(merge_groups):
+                    if left_idx in g:
+                        left_group_idx = gi
+                        break
+                if left_group_idx is not None:
+                    merge_groups[left_group_idx].append(idx)
+                    consumed[idx] = True
+                    continue
+                group = [left_idx, idx]
+            elif right_ok:
+                right_group_idx = None
+                for gi, g in enumerate(merge_groups):
+                    if right_idx in g:
+                        right_group_idx = gi
+                        break
+                if right_group_idx is not None:
+                    merge_groups[right_group_idx].insert(0, idx)
+                    consumed[idx] = True
+                    continue
+                group = [idx, right_idx]
+            else:
+                continue
+
+            group = sorted(set(group))
+            merge_groups.append(group)
+            for k in group:
+                consumed[k] = True
+
+        merge_groups = self._cleanup_groups(merge_groups)
+        pending_list, previews = self._execute_merges(ctx, merge_groups)
+        return merge_groups, pending_list, previews
+
+
+class RecursiveMergeStrategy(MergeStrategy):
+    """
+    递归合并策略：持续合并最碎的章节，直到所有章节字数 ≥ 阈值。
+
+    每轮选一对相邻的最短章节合并（优先合并两个都是短章节的，否则合并短章节+相邻），
+    迭代直到没有章节小于阈值或只剩一个章节。
+
+    适合需要统一章节粒度的场景（比如统一每章至少 2000 字）。
+    """
+    name = "recursive"
+    description = "递归合并最短相邻章节，直到所有章节≥字数阈值"
+
+    def apply(self, ctx: EPUBContext) -> MergeStrategyResult:
+        chapters = ctx.chapters
+        n = len(chapters)
+        if n < 2:
+            return [], [], []
+
+        is_short, is_aux = self._mark_short_chapters(chapters)
+
+        virtual_chapters: List[List[int]] = [[i] for i in range(n)]
+
+        def virtual_word_count(vc: List[int]) -> int:
+            return sum(chapters[i].word_count for i in vc)
+
+        def virtual_is_short(vc: List[int]) -> bool:
+            return (
+                virtual_word_count(vc) < self.min_word_count
+                and not all(is_aux[i] for i in vc)
+            )
+
+        max_iterations = n * 2
+        iteration = 0
+
+        while iteration < max_iterations:
+            iteration += 1
+
+            short_indices = [
+                i for i, vc in enumerate(virtual_chapters)
+                if virtual_is_short(vc)
+                and not all(is_aux[idx] for idx in vc)
+            ]
+            if not short_indices:
+                break
+
+            if len(virtual_chapters) < 2:
+                break
+
+            best_pair: Optional[Tuple[int, int]] = None
+            best_score = float('inf')
+
+            for i in range(len(virtual_chapters) - 1):
+                vc_i = virtual_chapters[i]
+                vc_j = virtual_chapters[i + 1]
+                i_short = virtual_is_short(vc_i)
+                j_short = virtual_is_short(vc_j)
+
+                if all(is_aux[idx] for idx in vc_i) or all(is_aux[idx] for idx in vc_j):
+                    continue
+
+                if i_short and j_short:
+                    score = min(virtual_word_count(vc_i), virtual_word_count(vc_j))
+                elif i_short or j_short:
+                    score = 1000000 + min(virtual_word_count(vc_i), virtual_word_count(vc_j))
+                else:
+                    continue
+
+                if score < best_score:
+                    best_score = score
+                    best_pair = (i, i + 1)
+
+            if best_pair is None:
+                break
+
+            a, b = best_pair
+            merged = virtual_chapters[a] + virtual_chapters[b]
+            virtual_chapters = virtual_chapters[:a] + [merged] + virtual_chapters[b + 1:]
+
+        all_groups: List[List[int]] = []
+        for vc in virtual_chapters:
+            if len(vc) >= 2 and not all(is_aux[i] for i in vc):
+                all_groups.append(sorted(vc))
+
+        all_groups = self._cleanup_groups(all_groups)
+        pending_list, previews = self._execute_merges(ctx, all_groups)
+        return all_groups, pending_list, previews
+
+
+_MERGE_STRATEGIES: Dict[MergeStrategyType, Type[MergeStrategy]] = {
+    MergeStrategyType.CONSECUTIVE: ConsecutiveMergeStrategy,
+    MergeStrategyType.NEAREST: NearestMergeStrategy,
+    MergeStrategyType.RECURSIVE: RecursiveMergeStrategy,
+}
+
+
+def get_merge_strategy(
+    strategy: MergeStrategyType | str,
+    min_word_count: int = 1000,
+    insert_separator: bool = True,
+) -> MergeStrategy:
+    """
+    获取合并策略实例
+
+    Args:
+        strategy: 策略类型或字符串
+        min_word_count: 最小字数阈值
+        insert_separator: 合并时是否插入分隔线
+
+    Returns:
+        MergeStrategy 实例
+    """
+    if isinstance(strategy, str):
+        strategy = MergeStrategyType.from_str(strategy)
+    cls = _MERGE_STRATEGIES[strategy]
+    return cls(min_word_count=min_word_count, insert_separator=insert_separator)
+
+
+def list_merge_strategies() -> List[Tuple[str, str, str]]:
+    """列出所有可用的合并策略：(name, short_name, description)"""
+    return [
+        (MergeStrategyType.CONSECUTIVE.value, "c", ConsecutiveMergeStrategy.description),
+        (MergeStrategyType.NEAREST.value, "n", NearestMergeStrategy.description),
+        (MergeStrategyType.RECURSIVE.value, "r", RecursiveMergeStrategy.description),
+    ]
 
 
 # ========== 拆分功能 ==========
@@ -356,153 +731,28 @@ def _merge_html_contents(
 def merge_small_chapters(
     ctx: EPUBContext,
     min_word_count: int = 1000,
+    strategy: MergeStrategyType | str = MergeStrategyType.default(),
+    insert_separator: bool = True,
 ) -> Tuple[List[List[int]], List[List[PendingChapter]], List[OperationPreview]]:
     """
-    自动合并字数过少的章节。
+    自动合并字数过少的章节（策略引擎入口）。
 
-    策略：
-    1. 连续短章节（>=2个）整体合并
-    2. 孤立短章节（被长章节包围的单个短章节）合并到字数更少的相邻章节
-       （优先向后合并，除非前一个章节字数明显更少）
+    Args:
+        ctx: EPUB 上下文
+        min_word_count: 最小字数阈值，章节字数小于此值会被考虑合并
+        strategy: 合并策略
+            - 'consecutive' (c): 仅合并≥2个的连续短章节
+            - 'nearest' (n): 连续短章节 + 孤立短章节就近合并（默认）
+            - 'recursive' (r): 递归合并直到所有章节≥阈值
+        insert_separator: 合并章节之间是否插入分隔线
 
     Returns:
         (groups: 每组被合并的原始章节索引列表,
          pending_chapters_per_group: 每组对应的 PendingChapter 列表,
          previews: 预览列表)
     """
-    if len(ctx.chapters) < 2:
-        return [], [], []
-
-    chapters = ctx.chapters
-    n = len(chapters)
-    is_short = [
-        (not c.is_auxiliary and c.word_count < min_word_count)
-        for c in chapters
-    ]
-    is_aux = [c.is_auxiliary for c in chapters]
-
-    merge_groups: List[List[int]] = []
-    consumed = [False] * n
-
-    # Pass 1: 连续短章节 (>=2)
-    i = 0
-    while i < n:
-        if is_short[i] and not consumed[i]:
-            j = i
-            while j < n and is_short[j]:
-                j += 1
-            run_len = j - i
-            if run_len >= 2:
-                group = list(range(i, j))
-                merge_groups.append(group)
-                for k in group:
-                    consumed[k] = True
-                i = j
-                continue
-        i += 1
-
-    # Pass 2: 孤立短章节 - 合并到相邻章节（跳过辅助页）
-    for idx in range(n):
-        if not is_short[idx] or consumed[idx]:
-            continue
-        # 孤立短章节
-        left_idx = idx - 1
-        right_idx = idx + 1
-        left_ok = (
-            left_idx >= 0
-            and not consumed[left_idx]
-            and not is_aux[left_idx]
-        )
-        right_ok = (
-            right_idx < n
-            and not consumed[right_idx]
-            and not is_aux[right_idx]
-        )
-
-        group: List[int] = []
-        if left_ok and right_ok:
-            # 优先合并到字数较少的一边；如果相等则向后合并
-            left_wc = chapters[left_idx].word_count
-            right_wc = chapters[right_idx].word_count
-            if left_wc < right_wc and left_wc < min_word_count * 3:
-                # 先看看左边组是否已经被确定
-                left_group_idx = None
-                for gi, g in enumerate(merge_groups):
-                    if left_idx in g:
-                        left_group_idx = gi
-                        break
-                if left_group_idx is not None:
-                    # 加入左边已有组
-                    merge_groups[left_group_idx].append(idx)
-                    consumed[idx] = True
-                    continue
-                else:
-                    group = [left_idx, idx]
-            else:
-                right_group_idx = None
-                for gi, g in enumerate(merge_groups):
-                    if right_idx in g:
-                        right_group_idx = gi
-                        break
-                if right_group_idx is not None:
-                    # 加入右边已有组（插入到组首）
-                    merge_groups[right_group_idx].insert(0, idx)
-                    consumed[idx] = True
-                    continue
-                else:
-                    group = [idx, right_idx]
-        elif left_ok:
-            left_group_idx = None
-            for gi, g in enumerate(merge_groups):
-                if left_idx in g:
-                    left_group_idx = gi
-                    break
-            if left_group_idx is not None:
-                merge_groups[left_group_idx].append(idx)
-                consumed[idx] = True
-                continue
-            group = [left_idx, idx]
-        elif right_ok:
-            right_group_idx = None
-            for gi, g in enumerate(merge_groups):
-                if right_idx in g:
-                    right_group_idx = gi
-                    break
-            if right_group_idx is not None:
-                merge_groups[right_group_idx].insert(0, idx)
-                consumed[idx] = True
-                continue
-            group = [idx, right_idx]
-        else:
-            # 两边都不可用（只有一个章节的 EPUB 或都被消耗），跳过
-            continue
-
-        # 对 group 排序并标记
-        group = sorted(set(group))
-        merge_groups.append(group)
-        for k in group:
-            consumed[k] = True
-
-    # 对每个组合并去重并排序
-    cleaned_groups: List[List[int]] = []
-    seen_groups = set()
-    for g in merge_groups:
-        g = sorted(set(g))
-        if len(g) >= 2:
-            key = tuple(g)
-            if key not in seen_groups:
-                seen_groups.add(key)
-                cleaned_groups.append(g)
-
-    results: List[List[PendingChapter]] = []
-    previews: List[OperationPreview] = []
-
-    for group in cleaned_groups:
-        pending, preview = merge_chapters(ctx, group)
-        results.append([pending])
-        previews.append(preview)
-
-    return cleaned_groups, results, previews
+    impl = get_merge_strategy(strategy, min_word_count, insert_separator)
+    return impl.apply(ctx)
 
 
 # ========== 重排功能 ==========
@@ -573,7 +823,6 @@ def _parse_chinese_number(s: str) -> Optional[float]:
     if not s:
         return None
 
-    # 快速路径：纯阿拉伯数字
     if re.fullmatch(r'\d+(?:\.\d+)?', s):
         try:
             return float(s)
@@ -582,7 +831,6 @@ def _parse_chinese_number(s: str) -> Optional[float]:
 
     total = 0
     current = 0
-    last_unit = 0
     has_digit = False
 
     for ch in s:
@@ -597,21 +845,18 @@ def _parse_chinese_number(s: str) -> Optional[float]:
                 current = 1
             total += current * val
             current = 0
-            last_unit = val
             has_digit = True
         elif val in (100, 1000):
             if current == 0:
                 current = 1
             total += current * val
             current = 0
-            last_unit = val
             has_digit = True
         elif val >= 10000:
             if current == 0 and total == 0:
                 current = 1
             total = (total + current) * val
             current = 0
-            last_unit = val
             has_digit = True
 
     if not has_digit:
@@ -626,7 +871,6 @@ def _extract_any_number(text: str) -> Optional[float]:
     if not text:
         return None
 
-    # 1. 阿拉伯数字（含小数）
     m = re.search(r'(\d+(?:\.\d+)?)', text)
     if m:
         try:
@@ -634,7 +878,6 @@ def _extract_any_number(text: str) -> Optional[float]:
         except ValueError:
             pass
 
-    # 2. 常见格式：第X章 / 第X节 / 第X回 / 卷X / X 章
     patterns = [
         r'第\s*([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿\d.]+)\s*[章回节卷部集篇]',
         r'[卷部集篇]\s*([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿\d.]+)',
@@ -648,7 +891,6 @@ def _extract_any_number(text: str) -> Optional[float]:
             if num is not None:
                 return num
 
-    # 3. 全部中文数字尝试
     cn_run = re.search(r'[零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿]{2,}', text)
     if cn_run:
         num = _parse_chinese_number(cn_run.group(0))

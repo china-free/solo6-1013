@@ -20,6 +20,8 @@ from .operations import (
     reorder_chapters,
     reorder_by_title,
     rename_chapters,
+    list_merge_strategies,
+    MergeStrategyType,
 )
 from .packer import apply_and_pack
 
@@ -205,10 +207,17 @@ def cmd_split(epub_path, output_path, heading_level, chapter_idx, auto_split, mi
 @click.option("-t", "--title", "merged_title", type=str, default=None, help="合并后的章节标题")
 @click.option("--auto", "auto_merge", is_flag=True, help="自动合并字数过少的相邻章节")
 @click.option("--min-words", type=int, default=1000, show_default=True, help="自动合并时最小字数阈值")
+@click.option(
+    "-s", "--strategy",
+    type=click.Choice(['consecutive', 'c', 'nearest', 'n', 'recursive', 'r'], case_sensitive=False),
+    default=MergeStrategyType.default().value,
+    show_default=True,
+    help="自动合并策略: consecutive(c)仅合并连续短章节 / nearest(n)连续+孤立就近合并 / recursive(r)递归合并到阈值",
+)
 @click.option("--no-separator", is_flag=True, help="不插入章节分隔线")
 @click.option("--preview", is_flag=True, help="仅预览不执行")
 @click.option("-y", "--yes", "assume_yes", is_flag=True, help="不提示确认直接执行")
-def cmd_merge(epub_path, output_path, range_spec, merged_title, auto_merge, min_words, no_separator, preview, assume_yes):
+def cmd_merge(epub_path, output_path, range_spec, merged_title, auto_merge, min_words, strategy, no_separator, preview, assume_yes):
     """合并相邻章节。"""
     if range_spec is None and not auto_merge:
         raise click.UsageError("必须指定 --range <范围> 或 --auto")
@@ -236,7 +245,9 @@ def cmd_merge(epub_path, output_path, range_spec, merged_title, auto_merge, min_
             all_previews.append(pv)
 
         elif auto_merge:
-            groups, results, previews = merge_small_chapters(ctx, min_words)
+            groups, results, previews = merge_small_chapters(
+                ctx, min_word_count=min_words, strategy=strategy, insert_separator=not no_separator
+            )
             for group, pending_list in zip(groups, results):
                 first_idx = group[0]
                 for idx in group:

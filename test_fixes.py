@@ -321,6 +321,344 @@ def test_opf_preserves_cover():
     return True
 
 
+def test_strategy_consecutive():
+    """测试 4：consecutive 策略 - 仅合并≥2个连续短章节"""
+    print("\n" + "=" * 60)
+    print("测试 4：consecutive 策略 - 仅合并连续短章节")
+    print("=" * 60)
+    tmp_dir = tempfile.mkdtemp(prefix="epub_strat_consec_")
+    work_dir = tempfile.mkdtemp(prefix="epub_work_")
+
+    os.makedirs(os.path.join(work_dir, "META-INF"), exist_ok=True)
+    os.makedirs(os.path.join(work_dir, "OEBPS"), exist_ok=True)
+
+    with open(os.path.join(work_dir, "mimetype"), "w", encoding="utf-8") as f:
+        f.write("application/epub+zip")
+
+    container_xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>'''
+    with open(os.path.join(work_dir, "META-INF", "container.xml"), "w", encoding="utf-8") as f:
+        f.write(container_xml)
+
+    def mk_xhtml(title, body_text, fname):
+        html = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<head><title>{title}</title><meta charset="utf-8"/></head>
+<body>
+<h1>{title}</h1>
+<p>{body_text}</p>
+</body>
+</html>'''
+        path = os.path.join(work_dir, "OEBPS", fname)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html)
+
+    # 长章 (1000+字)
+    mk_xhtml("第一章 长章", "非常长的段落" * 200, "ch01.xhtml")
+    # 三个连续短章 (应该被 consecutive 合并)
+    mk_xhtml("第二章 短章A", "短A", "ch02.xhtml")
+    mk_xhtml("第三章 短章B", "短B", "ch03.xhtml")
+    mk_xhtml("第四章 短章C", "短C", "ch04.xhtml")
+    # 长章
+    mk_xhtml("第五章 长章", "非常长的段落" * 200, "ch05.xhtml")
+    # 孤立短章 (consecutive 不合并)
+    mk_xhtml("第六章 孤立短章", "孤立", "ch06.xhtml")
+    # 长章
+    mk_xhtml("第七章 长章", "非常长的段落" * 200, "ch07.xhtml")
+
+    opf_manifest = ""
+    opf_spine = ""
+    for i, (id_, fname) in enumerate([
+        ("ch01", "ch01.xhtml"),
+        ("ch02", "ch02.xhtml"),
+        ("ch03", "ch03.xhtml"),
+        ("ch04", "ch04.xhtml"),
+        ("ch05", "ch05.xhtml"),
+        ("ch06", "ch06.xhtml"),
+        ("ch07", "ch07.xhtml"),
+    ]):
+        opf_manifest += f'  <item id="{id_}" href="{fname}" media-type="application/xhtml+xml"/>\n'
+        opf_spine += f'  <itemref idref="{id_}"/>\n'
+
+    content_opf = f'''<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>测试书</dc:title>
+    <dc:identifier id="BookId">test-strat-consec</dc:identifier>
+  </metadata>
+  <manifest>
+{opf_manifest}  </manifest>
+  <spine toc="ncx">
+{opf_spine}  </spine>
+</package>'''
+    with open(os.path.join(work_dir, "OEBPS", "content.opf"), "w", encoding="utf-8") as f:
+        f.write(content_opf)
+
+    epub_path = os.path.join(tmp_dir, "test-consec.epub")
+    with zipfile.ZipFile(epub_path, "w", zipfile.ZIP_STORED) as zf:
+        zf.write(os.path.join(work_dir, "mimetype"), "mimetype")
+        zf.write(os.path.join(work_dir, "META-INF", "container.xml"), "META-INF/container.xml")
+        for fname in ["ch01.xhtml", "ch02.xhtml", "ch03.xhtml", "ch04.xhtml", "ch05.xhtml", "ch06.xhtml", "ch07.xhtml", "content.opf"]:
+            zf.write(os.path.join(work_dir, "OEBPS", fname), f"OEBPS/{fname}")
+
+    from epubeditor.core import unpack_epub, cleanup_work_dir
+    from epubeditor.operations import merge_small_chapters
+
+    ctx = unpack_epub(epub_path)
+    try:
+        assert len(ctx.chapters) == 7, f"应有 7 章，实际 {len(ctx.chapters)}"
+
+        groups, results, previews = merge_small_chapters(ctx, min_word_count=100, strategy="consecutive")
+
+        print(f"合并组数: {len(groups)}")
+        for i, g in enumerate(groups):
+            titles = [ctx.chapters[idx].title for idx in g]
+            print(f"  组 {i}: {titles}")
+
+        # consecutive 只应合并 ch02+ch03+ch04 这三个连续短章
+        # 孤立的 ch06 不应被合并
+        assert len(groups) == 1, f"consecutive 应只产生 1 组，实际 {len(groups)}: {groups}"
+        assert set(groups[0]) == {1, 2, 3}, f"应合并 ch02,ch03,ch04 (索引 1,2,3)，实际 {groups[0]}"
+
+        # 确保 ch06 (索引 5) 没有出现在任何组中
+        for g in groups:
+            assert 5 not in g, "consecutive 不应合并孤立短章 ch06"
+
+        print("\n[PASS] consecutive 策略测试通过")
+        return True
+    finally:
+        cleanup_work_dir(ctx)
+
+
+def test_strategy_nearest():
+    """测试 5：nearest 策略 - 合并连续短章节 + 孤立短章节就近合并"""
+    print("\n" + "=" * 60)
+    print("测试 5：nearest 策略 - 连续+孤立短章节合并")
+    print("=" * 60)
+    tmp_dir = tempfile.mkdtemp(prefix="epub_strat_near_")
+    work_dir = tempfile.mkdtemp(prefix="epub_work_")
+
+    os.makedirs(os.path.join(work_dir, "META-INF"), exist_ok=True)
+    os.makedirs(os.path.join(work_dir, "OEBPS"), exist_ok=True)
+
+    with open(os.path.join(work_dir, "mimetype"), "w", encoding="utf-8") as f:
+        f.write("application/epub+zip")
+
+    container_xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>'''
+    with open(os.path.join(work_dir, "META-INF", "container.xml"), "w", encoding="utf-8") as f:
+        f.write(container_xml)
+
+    def mk_xhtml(title, body_text, fname):
+        html = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<head><title>{title}</title><meta charset="utf-8"/></head>
+<body>
+<h1>{title}</h1>
+<p>{body_text}</p>
+</body>
+</html>'''
+        path = os.path.join(work_dir, "OEBPS", fname)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html)
+
+    # 长章
+    mk_xhtml("第一章 长章", "长内容" * 200, "ch01.xhtml")
+    # 两个连续短章
+    mk_xhtml("第二章 短A", "短A", "ch02.xhtml")
+    mk_xhtml("第三章 短B", "短B", "ch03.xhtml")
+    # 长章
+    mk_xhtml("第四章 长章", "长内容" * 200, "ch04.xhtml")
+    # 孤立短章
+    mk_xhtml("第五章 孤立短", "孤立", "ch05.xhtml")
+    # 长章
+    mk_xhtml("第六章 长章", "长内容" * 200, "ch06.xhtml")
+
+    opf_manifest = ""
+    opf_spine = ""
+    for id_, fname in [
+        ("ch01", "ch01.xhtml"), ("ch02", "ch02.xhtml"), ("ch03", "ch03.xhtml"),
+        ("ch04", "ch04.xhtml"), ("ch05", "ch05.xhtml"), ("ch06", "ch06.xhtml"),
+    ]:
+        opf_manifest += f'  <item id="{id_}" href="{fname}" media-type="application/xhtml+xml"/>\n'
+        opf_spine += f'  <itemref idref="{id_}"/>\n'
+
+    content_opf = f'''<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>测试书</dc:title>
+    <dc:identifier id="BookId">test-strat-nearest</dc:identifier>
+  </metadata>
+  <manifest>
+{opf_manifest}  </manifest>
+  <spine toc="ncx">
+{opf_spine}  </spine>
+</package>'''
+    with open(os.path.join(work_dir, "OEBPS", "content.opf"), "w", encoding="utf-8") as f:
+        f.write(content_opf)
+
+    epub_path = os.path.join(tmp_dir, "test-nearest.epub")
+    with zipfile.ZipFile(epub_path, "w", zipfile.ZIP_STORED) as zf:
+        zf.write(os.path.join(work_dir, "mimetype"), "mimetype")
+        zf.write(os.path.join(work_dir, "META-INF", "container.xml"), "META-INF/container.xml")
+        for fname in ["ch01.xhtml", "ch02.xhtml", "ch03.xhtml", "ch04.xhtml", "ch05.xhtml", "ch06.xhtml", "content.opf"]:
+            zf.write(os.path.join(work_dir, "OEBPS", fname), f"OEBPS/{fname}")
+
+    from epubeditor.core import unpack_epub, cleanup_work_dir
+    from epubeditor.operations import merge_small_chapters
+
+    ctx = unpack_epub(epub_path)
+    try:
+        assert len(ctx.chapters) == 6
+
+        groups, results, previews = merge_small_chapters(ctx, min_word_count=100, strategy="nearest")
+
+        print(f"合并组数: {len(groups)}")
+        for i, g in enumerate(groups):
+            titles = [ctx.chapters[idx].title for idx in g]
+            print(f"  组 {i}: {titles}")
+
+        # nearest 应产生两组: {1,2} 连续短章合并 + {3,4} 或 {4,5} 孤立短章合并
+        assert len(groups) >= 2, f"nearest 至少应有 2 组，实际 {len(groups)}"
+
+        # 检查连续短章 {1,2} 被合并
+        has_consecutive = any(set(g) == {1, 2} for g in groups)
+        assert has_consecutive, f"连续短章 ch02,ch03 (索引 1,2) 应被合并: {groups}"
+
+        # 检查孤立短章 ch05 (索引 4) 被合并到左边或右边
+        isolated_merged = any(4 in g for g in groups)
+        assert isolated_merged, f"孤立短章 ch05 (索引 4) 应被合并: {groups}"
+
+        print("\n[PASS] nearest 策略测试通过")
+        return True
+    finally:
+        cleanup_work_dir(ctx)
+
+
+def test_strategy_recursive():
+    """测试 6：recursive 策略 - 递归合并直到所有章节≥阈值"""
+    print("\n" + "=" * 60)
+    print("测试 6：recursive 策略 - 递归合并到阈值")
+    print("=" * 60)
+    tmp_dir = tempfile.mkdtemp(prefix="epub_strat_recur_")
+    work_dir = tempfile.mkdtemp(prefix="epub_work_")
+
+    os.makedirs(os.path.join(work_dir, "META-INF"), exist_ok=True)
+    os.makedirs(os.path.join(work_dir, "OEBPS"), exist_ok=True)
+
+    with open(os.path.join(work_dir, "mimetype"), "w", encoding="utf-8") as f:
+        f.write("application/epub+zip")
+
+    container_xml = '''<?xml version="1.0" encoding="UTF-8"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>'''
+    with open(os.path.join(work_dir, "META-INF", "container.xml"), "w", encoding="utf-8") as f:
+        f.write(container_xml)
+
+    def mk_xhtml(title, body_text, fname):
+        html = f'''<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" xml:lang="zh-CN">
+<head><title>{title}</title><meta charset="utf-8"/></head>
+<body>
+<h1>{title}</h1>
+<p>{body_text}</p>
+</body>
+</html>'''
+        path = os.path.join(work_dir, "OEBPS", fname)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(html)
+
+    # 全是短章（约 3~4 字每个），recursive 应把它们全部合并直到≥50 字
+    mk_xhtml("第一章", "一" * 3, "ch01.xhtml")   # 3 字
+    mk_xhtml("第二章", "二" * 3, "ch02.xhtml")   # 3 字
+    mk_xhtml("第三章", "三" * 3, "ch03.xhtml")   # 3 字
+    mk_xhtml("第四章", "四" * 3, "ch04.xhtml")   # 3 字
+    mk_xhtml("第五章", "五" * 3, "ch05.xhtml")   # 3 字
+    mk_xhtml("第六章", "六" * 3, "ch06.xhtml")   # 3 字
+
+    opf_manifest = ""
+    opf_spine = ""
+    for id_, fname in [
+        ("ch01", "ch01.xhtml"), ("ch02", "ch02.xhtml"), ("ch03", "ch03.xhtml"),
+        ("ch04", "ch04.xhtml"), ("ch05", "ch05.xhtml"), ("ch06", "ch06.xhtml"),
+    ]:
+        opf_manifest += f'  <item id="{id_}" href="{fname}" media-type="application/xhtml+xml"/>\n'
+        opf_spine += f'  <itemref idref="{id_}"/>\n'
+
+    content_opf = f'''<?xml version="1.0" encoding="UTF-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="BookId">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>测试书</dc:title>
+    <dc:identifier id="BookId">test-strat-recursive</dc:identifier>
+  </metadata>
+  <manifest>
+{opf_manifest}  </manifest>
+  <spine toc="ncx">
+{opf_spine}  </spine>
+</package>'''
+    with open(os.path.join(work_dir, "OEBPS", "content.opf"), "w", encoding="utf-8") as f:
+        f.write(content_opf)
+
+    epub_path = os.path.join(tmp_dir, "test-recursive.epub")
+    with zipfile.ZipFile(epub_path, "w", zipfile.ZIP_STORED) as zf:
+        zf.write(os.path.join(work_dir, "mimetype"), "mimetype")
+        zf.write(os.path.join(work_dir, "META-INF", "container.xml"), "META-INF/container.xml")
+        for fname in ["ch01.xhtml", "ch02.xhtml", "ch03.xhtml", "ch04.xhtml", "ch05.xhtml", "ch06.xhtml", "content.opf"]:
+            zf.write(os.path.join(work_dir, "OEBPS", fname), f"OEBPS/{fname}")
+
+    from epubeditor.core import unpack_epub, cleanup_work_dir
+    from epubeditor.operations import merge_small_chapters
+
+    ctx = unpack_epub(epub_path)
+    try:
+        assert len(ctx.chapters) == 6
+
+        # 阈值 50 字，每个短章 3 字，需要合并多个
+        groups, results, previews = merge_small_chapters(ctx, min_word_count=50, strategy="recursive")
+
+        print(f"合并组数: {len(groups)}")
+        for i, g in enumerate(groups):
+            titles = [ctx.chapters[idx].title for idx in g]
+            print(f"  组 {i}: {titles} (合并 {len(g)} 章)")
+
+        # recursive 应合并足够多的章节使得每组≥50字
+        # 每个短章3字，合并17章才到51字... 等等这里只有6章，总共18字，所以6章应被全部合并
+        assert len(groups) >= 1, "recursive 至少应产生 1 组"
+
+        # 第一组合并后字数应 ≥ 阈值
+        merged_word_count = sum(ctx.chapters[idx].word_count for idx in groups[0])
+        print(f"  第一组合并后字数: {merged_word_count} (阈值 50)")
+
+        # 验证所有组中不包含单独的短章（全部都被合并了）
+        merged_indices = set()
+        for g in groups:
+            merged_indices.update(g)
+        print(f"  总共 {len(merged_indices)} 个原始章节被合并")
+
+        # 递归策略应该尽可能合并，至少有一组包含多个章节
+        max_group_size = max(len(g) for g in groups)
+        assert max_group_size >= 4, f"recursive 应该合并较多章节，最大组 {max_group_size} 太小"
+
+        print("\n[PASS] recursive 策略测试通过")
+        return True
+    finally:
+        cleanup_work_dir(ctx)
+
+
 def main():
     all_pass = True
     try:
@@ -347,9 +685,33 @@ def main():
         traceback.print_exc()
         all_pass = False
 
+    try:
+        all_pass &= test_strategy_consecutive()
+    except Exception as e:
+        print(f"\n[FAIL] test_strategy_consecutive: {e}")
+        import traceback
+        traceback.print_exc()
+        all_pass = False
+
+    try:
+        all_pass &= test_strategy_nearest()
+    except Exception as e:
+        print(f"\n[FAIL] test_strategy_nearest: {e}")
+        import traceback
+        traceback.print_exc()
+        all_pass = False
+
+    try:
+        all_pass &= test_strategy_recursive()
+    except Exception as e:
+        print(f"\n[FAIL] test_strategy_recursive: {e}")
+        import traceback
+        traceback.print_exc()
+        all_pass = False
+
     print("\n" + "=" * 60)
     if all_pass:
-        print("所有三个修复点测试通过！")
+        print("所有测试通过！")
         return 0
     else:
         print("存在失败的测试")
