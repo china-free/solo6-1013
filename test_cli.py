@@ -43,7 +43,15 @@ def main():
         print(f"\n--- {name}: epub-edit {' '.join(args)} ---")
         r = run_cli_module(args)
         if r.output:
-            print(r.output[:1500])
+            out_text = r.output[:1500]
+            # 在 Windows 控制台替换不可编码字符
+            try:
+                print(out_text)
+            except UnicodeEncodeError:
+                safe = out_text.encode(sys.stdout.encoding or 'utf-8', errors='replace').decode(
+                    sys.stdout.encoding or 'utf-8', errors='replace'
+                )
+                print(safe)
         if r.exit_code != 0 and r.exception:
             import traceback
             traceback.print_exception(type(r.exception), r.exception, r.exception.__traceback__)

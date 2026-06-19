@@ -123,12 +123,14 @@ def update_chapter_titles(ctx: EPUBContext, chapters: List[ChapterInfo]) -> List
 def update_opf(ctx: EPUBContext, chapters: List[ChapterInfo]) -> None:
     """
     更新 content.opf 文件：manifest, spine
+
+    策略：仅替换原始 spine 中属于正文（ctx.chapters）的 xhtml 条目，
+    保留封面、版权页、目录导航页等非正文中的 xhtml 文件及对应 spine 顺序。
     """
     ET.register_namespace('', 'http://www.idpf.org/2007/opf')
     ET.register_namespace('dc', 'http://purl.org/dc/elements/1.1/')
     ET.register_namespace('opf', 'http://www.idpf.org/2007/opf')
 
-    ns = ctx.opf_ns
     opf_ns = 'http://www.idpf.org/2007/opf'
 
     tree = ET.parse(ctx.opf_path)
@@ -155,26 +157,65 @@ def update_opf(ctx: EPUBContext, chapters: List[ChapterInfo]) -> None:
         spine = ET.SubElement(root, f'{{{opf_ns}}}spine')
         spine.set('toc', 'ncx')
 
-    existing_ids = set()
-    existing_items_to_remove = []
+    original_chapter_ids = {c.id for c in ctx.chapters}
+
+    manifest_items_by_id: Dict[str, ET.Element] = {}
+    manifest_non_chapter_items: List[ET.Element] = []
     for item in list(manifest):
         tag_name = strip_ns(item.tag)
         if tag_name == 'item':
             item_id = item.get('id', '')
-            media_type = item.get('media-type', '')
-            if media_type in ('application/xhtml+xml', 'text/html'):
-                existing_items_to_remove.append(item)
+            if item_id in original_chapter_ids:
+                manifest.remove(item)
             else:
-                existing_ids.add(item_id)
+                manifest_items_by_id[item_id] = item
+                manifest_non_chapter_items.append(item)
 
-    for item in existing_items_to_remove:
-        manifest.remove(item)
+    spine_itemrefs_before: List[ET.Element] = []
+    spine_itemrefs_after: List[ET.Element] = []
+    spine_seen_first_chapter = False
+    spine_seen_last_chapter = False
+    all_spine_refs = list(spine)
+
+    original_chapter_ids_set = original_chapter_ids
+    chapter_id_positions = {}
+    for pos, c in enumerate(ctx.chapters):
+        chapter_id_positions[c.id] = pos
+    first_chapter_id = ctx.chapters[0].id if ctx.chapters else None
+    last_chapter_id = ctx.chapters[-1].id if ctx.chapters else None
+
+    first_chapter_spine_idx = None
+    last_chapter_spine_idx = None
+    for si, itemref in enumerate(all_spine_refs):
+        if strip_ns(itemref.tag) != 'itemref':
+            continue
+        idref = itemref.get('idref', '')
+        if idref in original_chapter_ids_set:
+            if first_chapter_spine_idx is None:
+                first_chapter_spine_idx = si
+            last_chapter_spine_idx = si
+
+    for si, itemref in enumerate(all_spine_refs):
+        if strip_ns(itemref.tag) != 'itemref':
+            continue
+        idref = itemref.get('idref', '')
+        if idref in original_chapter_ids_set:
+            spine_seen_first_chapter = True
+            spine_seen_last_chapter = (si == last_chapter_spine_idx)
+            spine.remove(itemref)
+        else:
+            if not spine_seen_first_chapter:
+                spine_itemrefs_before.append(itemref)
+                spine.remove(itemref)
+            elif spine_seen_last_chapter or last_chapter_spine_idx is None:
+                spine_itemrefs_after.append(itemref)
+                spine.remove(itemref)
 
     for itemref in list(spine):
-        tag_name = strip_ns(itemref.tag)
-        if tag_name == 'itemref':
+        if strip_ns(itemref.tag) == 'itemref':
             spine.remove(itemref)
 
+    existing_ids = set(manifest_items_by_id.keys())
     used_ids = set(existing_ids)
     for chap in chapters:
         clean_id = re.sub(r'[^a-zA-Z0-9_.-]', '_', chap.id)
@@ -191,8 +232,13 @@ def update_opf(ctx: EPUBContext, chapters: List[ChapterInfo]) -> None:
         item.set('href', chap.file_name.replace('\\', '/'))
         item.set('media-type', 'application/xhtml+xml')
 
+    for itemref in spine_itemrefs_before:
+        spine.append(itemref)
+    for chap in chapters:
         itemref = ET.SubElement(spine, f'{{{opf_ns}}}itemref')
         itemref.set('idref', chap.id)
+    for itemref in spine_itemrefs_after:
+        spine.append(itemref)
 
     _prettify_xml(root)
     tree.write(ctx.opf_path, encoding='utf-8', xml_declaration=True)

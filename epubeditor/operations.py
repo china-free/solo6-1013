@@ -356,44 +356,153 @@ def _merge_html_contents(
 def merge_small_chapters(
     ctx: EPUBContext,
     min_word_count: int = 1000,
-) -> Tuple[List[List[PendingChapter]], List[OperationPreview]]:
+) -> Tuple[List[List[int]], List[List[PendingChapter]], List[OperationPreview]]:
     """
-    自动合并小于指定字数的相邻章节
+    自动合并字数过少的章节。
+
+    策略：
+    1. 连续短章节（>=2个）整体合并
+    2. 孤立短章节（被长章节包围的单个短章节）合并到字数更少的相邻章节
+       （优先向后合并，除非前一个章节字数明显更少）
 
     Returns:
-        (每组合并结果列表, 预览列表)
+        (groups: 每组被合并的原始章节索引列表,
+         pending_chapters_per_group: 每组对应的 PendingChapter 列表,
+         previews: 预览列表)
     """
     if len(ctx.chapters) < 2:
-        return [], []
+        return [], [], []
+
+    chapters = ctx.chapters
+    n = len(chapters)
+    is_short = [
+        (not c.is_auxiliary and c.word_count < min_word_count)
+        for c in chapters
+    ]
+    is_aux = [c.is_auxiliary for c in chapters]
 
     merge_groups: List[List[int]] = []
-    current_group: List[int] = []
+    consumed = [False] * n
 
-    for idx, chapter in enumerate(ctx.chapters):
-        if chapter.word_count < min_word_count:
-            current_group.append(idx)
-        else:
-            if len(current_group) >= 2:
-                merge_groups.append(current_group)
-            elif len(current_group) == 1:
-                if idx < len(ctx.chapters) - 1 and ctx.chapters[idx + 1].word_count < min_word_count:
-                    current_group.append(idx)
+    # Pass 1: 连续短章节 (>=2)
+    i = 0
+    while i < n:
+        if is_short[i] and not consumed[i]:
+            j = i
+            while j < n and is_short[j]:
+                j += 1
+            run_len = j - i
+            if run_len >= 2:
+                group = list(range(i, j))
+                merge_groups.append(group)
+                for k in group:
+                    consumed[k] = True
+                i = j
+                continue
+        i += 1
+
+    # Pass 2: 孤立短章节 - 合并到相邻章节（跳过辅助页）
+    for idx in range(n):
+        if not is_short[idx] or consumed[idx]:
+            continue
+        # 孤立短章节
+        left_idx = idx - 1
+        right_idx = idx + 1
+        left_ok = (
+            left_idx >= 0
+            and not consumed[left_idx]
+            and not is_aux[left_idx]
+        )
+        right_ok = (
+            right_idx < n
+            and not consumed[right_idx]
+            and not is_aux[right_idx]
+        )
+
+        group: List[int] = []
+        if left_ok and right_ok:
+            # 优先合并到字数较少的一边；如果相等则向后合并
+            left_wc = chapters[left_idx].word_count
+            right_wc = chapters[right_idx].word_count
+            if left_wc < right_wc and left_wc < min_word_count * 3:
+                # 先看看左边组是否已经被确定
+                left_group_idx = None
+                for gi, g in enumerate(merge_groups):
+                    if left_idx in g:
+                        left_group_idx = gi
+                        break
+                if left_group_idx is not None:
+                    # 加入左边已有组
+                    merge_groups[left_group_idx].append(idx)
+                    consumed[idx] = True
                     continue
-                merge_groups.append(current_group)
-            current_group = []
+                else:
+                    group = [left_idx, idx]
+            else:
+                right_group_idx = None
+                for gi, g in enumerate(merge_groups):
+                    if right_idx in g:
+                        right_group_idx = gi
+                        break
+                if right_group_idx is not None:
+                    # 加入右边已有组（插入到组首）
+                    merge_groups[right_group_idx].insert(0, idx)
+                    consumed[idx] = True
+                    continue
+                else:
+                    group = [idx, right_idx]
+        elif left_ok:
+            left_group_idx = None
+            for gi, g in enumerate(merge_groups):
+                if left_idx in g:
+                    left_group_idx = gi
+                    break
+            if left_group_idx is not None:
+                merge_groups[left_group_idx].append(idx)
+                consumed[idx] = True
+                continue
+            group = [left_idx, idx]
+        elif right_ok:
+            right_group_idx = None
+            for gi, g in enumerate(merge_groups):
+                if right_idx in g:
+                    right_group_idx = gi
+                    break
+            if right_group_idx is not None:
+                merge_groups[right_group_idx].insert(0, idx)
+                consumed[idx] = True
+                continue
+            group = [idx, right_idx]
+        else:
+            # 两边都不可用（只有一个章节的 EPUB 或都被消耗），跳过
+            continue
 
-    if len(current_group) >= 2:
-        merge_groups.append(current_group)
+        # 对 group 排序并标记
+        group = sorted(set(group))
+        merge_groups.append(group)
+        for k in group:
+            consumed[k] = True
+
+    # 对每个组合并去重并排序
+    cleaned_groups: List[List[int]] = []
+    seen_groups = set()
+    for g in merge_groups:
+        g = sorted(set(g))
+        if len(g) >= 2:
+            key = tuple(g)
+            if key not in seen_groups:
+                seen_groups.add(key)
+                cleaned_groups.append(g)
 
     results: List[List[PendingChapter]] = []
     previews: List[OperationPreview] = []
 
-    for group in merge_groups:
+    for group in cleaned_groups:
         pending, preview = merge_chapters(ctx, group)
         results.append([pending])
         previews.append(preview)
 
-    return results, previews
+    return cleaned_groups, results, previews
 
 
 # ========== 重排功能 ==========
@@ -449,6 +558,115 @@ def reorder_chapters(
     return new_chapters, preview
 
 
+_CN_NUM_MAP = {
+    '零': 0, '〇': 0, '○': 0, 'Ｏ': 0,
+    '一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5,
+    '六': 6, '七': 7, '八': 8, '九': 9,
+    '十': 10, '廿': 20, '卅': 30, '卌': 40,
+    '百': 100, '千': 1000, '万': 10000, '亿': 100000000,
+}
+
+
+def _parse_chinese_number(s: str) -> Optional[float]:
+    """将中文数字字符串解析为整数，失败返回 None"""
+    s = s.strip()
+    if not s:
+        return None
+
+    # 快速路径：纯阿拉伯数字
+    if re.fullmatch(r'\d+(?:\.\d+)?', s):
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    total = 0
+    current = 0
+    last_unit = 0
+    has_digit = False
+
+    for ch in s:
+        if ch not in _CN_NUM_MAP:
+            return None
+        val = _CN_NUM_MAP[ch]
+        if val < 10:
+            current = val
+            has_digit = True
+        elif val == 10:
+            if current == 0:
+                current = 1
+            total += current * val
+            current = 0
+            last_unit = val
+            has_digit = True
+        elif val in (100, 1000):
+            if current == 0:
+                current = 1
+            total += current * val
+            current = 0
+            last_unit = val
+            has_digit = True
+        elif val >= 10000:
+            if current == 0 and total == 0:
+                current = 1
+            total = (total + current) * val
+            current = 0
+            last_unit = val
+            has_digit = True
+
+    if not has_digit:
+        return None
+
+    total += current
+    return float(total)
+
+
+def _extract_any_number(text: str) -> Optional[float]:
+    """从标题中提取任意数字（阿拉伯或中文）"""
+    if not text:
+        return None
+
+    # 1. 阿拉伯数字（含小数）
+    m = re.search(r'(\d+(?:\.\d+)?)', text)
+    if m:
+        try:
+            return float(m.group(1))
+        except ValueError:
+            pass
+
+    # 2. 常见格式：第X章 / 第X节 / 第X回 / 卷X / X 章
+    patterns = [
+        r'第\s*([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿\d.]+)\s*[章回节卷部集篇]',
+        r'[卷部集篇]\s*([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿\d.]+)',
+        r'([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿]{1,8})\s*[章回节卷部集篇]',
+        r'^([零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿\d.]+)\b',
+    ]
+    for pat in patterns:
+        m = re.search(pat, text)
+        if m:
+            num = _parse_chinese_number(m.group(1))
+            if num is not None:
+                return num
+
+    # 3. 全部中文数字尝试
+    cn_run = re.search(r'[零〇○Ｏ一二两三四五六七八九十廿卅卌百千万亿]{2,}', text)
+    if cn_run:
+        num = _parse_chinese_number(cn_run.group(0))
+        if num is not None:
+            return num
+
+    return None
+
+
+def _normalized_title_sort_key(text: str) -> str:
+    """去除前后缀噪声后的标题文本"""
+    t = text.strip()
+    t = re.sub(r'^(第[^\s]{0,6}[章回节卷部集篇]\s*)', '', t)
+    t = re.sub(r'^[卷部集篇][^\s]{0,6}\s*', '', t)
+    t = re.sub(r'^[\d一二两三四五六七八九十百千万零〇○Ｏ\.\- ]+[、\.\s]+', '', t)
+    return t.strip()
+
+
 def reorder_by_title(
     ctx: EPUBContext,
     numeric: bool = True,
@@ -458,25 +676,22 @@ def reorder_by_title(
 
     Args:
         ctx: EPUB 上下文
-        numeric: 是否提取标题中的数字进行排序
+        numeric: 是否提取标题中的数字进行排序（阿拉伯数字 + 中文数字）
 
     Returns:
         (重新排序后的章节列表, 预览信息)
     """
-    def sort_key(chap: ChapterInfo) -> Tuple:
+    def sort_key(item: Tuple[int, ChapterInfo]) -> Tuple:
+        idx, chap = item
         title = chap.title
         if numeric:
-            match = re.search(r'(\d+(?:\.\d+)?)', title)
-            if match:
-                try:
-                    num = float(match.group(1))
-                    return (0, num, title)
-                except ValueError:
-                    pass
-        return (1, title)
+            num = _extract_any_number(title)
+            if num is not None:
+                return (0, num, _normalized_title_sort_key(title), idx)
+        return (1, _normalized_title_sort_key(title), title, idx)
 
     indexed = list(enumerate(ctx.chapters))
-    indexed.sort(key=lambda x: sort_key(x[1]))
+    indexed.sort(key=sort_key)
     new_order = [idx for idx, _ in indexed]
 
     return reorder_chapters(ctx, new_order)

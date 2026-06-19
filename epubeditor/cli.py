@@ -236,23 +236,8 @@ def cmd_merge(epub_path, output_path, range_spec, merged_title, auto_merge, min_
             all_previews.append(pv)
 
         elif auto_merge:
-            results, previews = merge_small_chapters(ctx, min_words)
-            # 需要构建 pending_replacements
-            processed_groups: List[List[int]] = []
-            # 重新解析得到 groups
-            if len(ctx.chapters) >= 2:
-                group = []
-                for idx, chapter in enumerate(ctx.chapters):
-                    if chapter.word_count < min_words:
-                        group.append(idx)
-                    else:
-                        if len(group) >= 2:
-                            processed_groups.append(group)
-                        group = []
-                if len(group) >= 2:
-                    processed_groups.append(group)
-
-            for group, pending_list in zip(processed_groups, results):
+            groups, results, previews = merge_small_chapters(ctx, min_words)
+            for group, pending_list in zip(groups, results):
                 first_idx = group[0]
                 for idx in group:
                     pending_replacements[idx] = []

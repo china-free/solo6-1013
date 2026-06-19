@@ -28,9 +28,11 @@ class ChapterInfo:
     toc_level: int = 1
     toc_parent: Optional[str] = None
     file_path: str = ""
+    is_auxiliary: bool = False
 
     def __str__(self) -> str:
-        return f"[{self.spine_position:3d}] {self.id:15s} | {self.title} ({self.word_count}字)"
+        flag = " [辅]" if self.is_auxiliary else ""
+        return f"[{self.spine_position:3d}] {self.id:15s} | {self.title}{flag} ({self.word_count}字)"
 
 
 @dataclass
@@ -174,6 +176,45 @@ def _find_ncx_path(ctx: EPUBContext) -> Optional[str]:
     return None
 
 
+def _is_auxiliary_chapter(item_id: str, href: str, title: str, toc_level: int) -> bool:
+    """
+    启发式判断是否为辅助页（封面/版权/目录/附录/索引等辅助页，而非正文）
+
+    判断规则：
+    1. id 或文件名包含明显的辅助页关键词: cover/titlepage/copyright/dedication/foreword/preface/introduction/toc/nav/appendix/colophon/index/epub/nav/前言/序/目录/版权/扉页/封面/附录/后记/索引）
+    2. 标题包含辅助关键词
+    """
+    lname = os.path.basename(href).lower()
+    lid = item_id.lower()
+    ltitle = title.lower()
+
+    aux_keywords = (
+        'cover', 'titlepage', 'copyright', 'dedication', 'foreword',
+        'preface', 'prologue', 'toc', 'nav', 'appendix', 'colophon',
+        'index', 'glossary', 'bibliography', 'about', 'halftitle',
+        'imprint', 'acknowledgment', '后序',
+    )
+    aux_title_keywords_cn = (
+        '封面', '扉页', '版权', '目录', '前言', '序言', '序章', '楔子',
+        '后记', '附录', '索引', '参考文献', '致谢', '导读', '凡例',
+        '内容简介', '作者简介', '出版说明',
+    )
+
+    for kw in aux_keywords:
+        if kw in lname or kw in lid:
+            return True
+    for kw in aux_title_keywords_cn:
+        if kw in title:
+            return True
+
+    if re.match(r'^(第?[零〇○Ｏ\s]*[序楔]|序言?|前言|引论|绪论|导读)', title):
+        return True
+    if re.match(r'^(附录|后记|跋|索引|参考文献|尾记|结语|尾声)', title):
+        return True
+
+    return False
+
+
 def _load_chapters(ctx: EPUBContext) -> List[ChapterInfo]:
     """加载所有章节信息"""
     chapters: List[ChapterInfo] = []
@@ -204,6 +245,8 @@ def _load_chapters(ctx: EPUBContext) -> List[ChapterInfo]:
             if item_id in manifest:
                 spine_items.append((idx, item_id))
 
+    ncx_hrefs_in_toc = set(toc_map.keys())
+
     for spine_pos, item_id in spine_items:
         href, media_type = manifest[item_id]
         if media_type not in ('application/xhtml+xml', 'text/html'):
@@ -224,6 +267,8 @@ def _load_chapters(ctx: EPUBContext) -> List[ChapterInfo]:
         title = toc_title if toc_title else _extract_title_from_html(content, href)
         word_count = _count_words(_extract_body_text(content))
 
+        is_aux = _is_auxiliary_chapter(item_id, href, title, toc_level)
+
         chapter = ChapterInfo(
             index=len(chapters),
             id=item_id,
@@ -233,6 +278,7 @@ def _load_chapters(ctx: EPUBContext) -> List[ChapterInfo]:
             spine_position=spine_pos,
             toc_level=toc_level,
             file_path=file_path,
+            is_auxiliary=is_aux,
         )
         chapters.append(chapter)
 
