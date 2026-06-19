@@ -1,0 +1,5 @@
+EbookLib>=0.18
+beautifulsoup4>=4.12
+lxml>=4.9
+click>=8.1
+rich>=13.0

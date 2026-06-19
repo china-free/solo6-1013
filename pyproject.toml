@@ -1,0 +1,24 @@
+[project]
+name = "epub-editor"
+version = "0.1.0"
+description = "EPUB 电子书章节编辑工具 - 拆分、合并、重排和重命名 EPUB 章节"
+requires-python = ">=3.9"
+authors = [{ name = "EPUB Editor" }]
+dependencies = [
+    "EbookLib>=0.18",
+    "beautifulsoup4>=4.12",
+    "lxml>=4.9",
+    "click>=8.1",
+    "rich>=13.0",
+]
+
+[project.scripts]
+epub-edit = "epubeditor.cli:main"
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["epubeditor*"]
